@@ -1,22 +1,61 @@
-Share Market Project – Description
 
-The Share Market Project is designed to provide an understanding of the stock market and its operations. It focuses on buying and selling shares, tracking stock prices, analyzing market trends, and understanding investment strategies.
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Share Market Project</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
 
-The project helps users learn how the share market works by providing information about different companies, stock prices, market performance, and investment opportunities. It aims to make stock market analysis easier through a simple and user-friendly interface.
+    <header>
+        <h1>📈 Share Market Dashboard</h1>
+        <p>Track Stock Prices and Market Performance</p>
+    </header>
 
-Main Features:
+    <div class="container">
+        <h2>Stock Market Overview</h2>
 
-    View company details and stock prices.
+        <input type="text" id="search"
+        placeholder="Search company..."
+        onkeyup="searchStock()">
 
-    Track daily share price movements.
+        <table id="stockTable">
+            <tr>
+                <th>Company</th>
+                <th>Price (₹)</th>
+                <th>Change</th>
+            </tr>
 
-    Analyze market trends and performance.
+            <tr>
+                <td>Reliance</td>
+                <td>1250</td>
+                <td class="green">+2.5%</td>
+            </tr>
 
-    Understand buying and selling of shares.
+            <tr>
+                <td>TCS</td>
+                <td>3400</td>
+                <td class="red">-1.2%</td>
+            </tr>
 
-    Display stock market data through charts and graphs.
+            <tr>
+                <td>Infosys</td>
+                <td>1800</td>
+                <td class="green">+1.8%</td>
+            </tr>
 
-    Learn basic investment concepts and risk management.
+            <tr>
+                <td>HDFC Bank</td>
+                <td>1650</td>
+                <td class="green">+0.9%</td>
+            </tr>
+        </table>
+    </div>
 
-Objective:
-The main objective of this project is to develop a platform that helps users understand stock market activities, analyze share price movements, and make informed investment decisions.
+    <footer>
+        <p>Share Market Management System | Student Project</p>
+    </footer>
+
+    <script src="script.js"></script>
+</body>
+</html>
