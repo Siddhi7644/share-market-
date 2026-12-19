@@ -20,3 +20,7 @@ Main Features:
 
 Objective:
 The main objective of this project is to develop a platform that helps users understand stock market activities, analyze share price movements, and make informed investment decisions.
+
+
+
+https://janhavighodake85.atlassian.net/browse/KAN-6
