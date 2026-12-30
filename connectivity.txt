@@ -1,0 +1,5287 @@
+# ============================================================
+# SHARE MARKET LOAN MANAGEMENT SYSTEM
+# FLASK + POSTGRESQL
+# ============================================================
+
+# Run this first in Jupyter / Colab:
+# !pip install flask psycopg2-binary werkzeug reportlab -q
+
+
+import os
+import re
+import uuid
+import traceback
+from io import BytesIO
+from decimal import Decimal, InvalidOperation
+
+import psycopg2
+from psycopg2 import sql
+from psycopg2.errors import UniqueViolation
+
+from flask import (
+    Flask,
+    request,
+    redirect,
+    session,
+    render_template_string,
+    send_file
+)
+
+from werkzeug.security import (
+    generate_password_hash,
+    check_password_hash
+)
+
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+from reportlab.lib import colors
+
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_PORT = os.getenv("DB_PORT", "5432")
+DB_NAME = os.getenv("DB_NAME", "database_project")
+DB_USER = os.getenv("DB_USER", "postgres")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "swami25")
+
+APP_SECRET_KEY = os.getenv(
+    "FLASK_SECRET_KEY",
+    "share-market-loan-secret-key-2026"
+)
+
+def get_connection(database=DB_NAME):
+    """
+    Create PostgreSQL connection.
+    """
+
+    return psycopg2.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        database=database,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        connect_timeout=10
+    )
+
+
+def database_exists():
+    """
+    Check whether target database exists.
+    """
+
+    conn = None
+    cur = None
+
+    try:
+        conn = get_connection("postgres")
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT 1
+            FROM pg_database
+            WHERE datname = %s
+            """,
+            (DB_NAME,)
+        )
+
+        return cur.fetchone() is not None
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+def create_database_if_needed():
+    """
+    Create database automatically if it does not exist.
+
+    PostgreSQL user must have permission to create databases.
+    """
+
+    try:
+
+        if database_exists():
+
+            print("Database already exists:", DB_NAME)
+            return
+
+        print("Database does not exist.")
+        print("Creating database:", DB_NAME)
+
+        conn = get_connection("postgres")
+        conn.autocommit = True
+
+        cur = conn.cursor()
+
+        # Database name is controlled by configuration.
+        cur.execute(
+            sql.SQL("CREATE DATABASE {}").format(
+                sql.Identifier(DB_NAME)
+            )
+        )
+
+        cur.close()
+        conn.close()
+
+        print("Database created successfully.")
+
+    except Exception:
+
+        print()
+        print("DATABASE CREATION ERROR")
+        traceback.print_exc()
+        print()
+
+        raise
+
+def create_tables():
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+
+                user_id SERIAL PRIMARY KEY,
+
+                full_name VARCHAR(100) NOT NULL,
+
+                email VARCHAR(150) UNIQUE NOT NULL,
+
+                phone VARCHAR(15) NOT NULL,
+
+                password_hash VARCHAR(255) NOT NULL,
+
+                upi_id VARCHAR(100),
+
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cur.execute(
+            """
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS upi_id VARCHAR(100)
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS admins (
+
+                admin_id SERIAL PRIMARY KEY,
+
+                username VARCHAR(50) UNIQUE NOT NULL,
+
+                password_hash VARCHAR(255) NOT NULL,
+
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS loan_applications (
+
+                loan_id SERIAL PRIMARY KEY,
+
+                user_id INTEGER NOT NULL,
+
+                pan_number VARCHAR(10) NOT NULL,
+
+                demat_number VARCHAR(50) NOT NULL,
+
+                share_value NUMERIC(15,2) NOT NULL,
+
+                requested_loan_amount NUMERIC(15,2) NOT NULL,
+
+                interest_rate NUMERIC(5,2) NOT NULL,
+
+                tenure_months INTEGER NOT NULL,
+
+                loan_purpose TEXT NOT NULL,
+
+                status VARCHAR(20) DEFAULT 'Pending',
+
+                admin_remark TEXT,
+
+                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                FOREIGN KEY (user_id)
+                    REFERENCES users(user_id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS loan_history (
+
+                history_id SERIAL PRIMARY KEY,
+
+                loan_id INTEGER NOT NULL,
+
+                old_status VARCHAR(20),
+
+                new_status VARCHAR(20),
+
+                remark TEXT,
+
+                changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                FOREIGN KEY (loan_id)
+                    REFERENCES loan_applications(loan_id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS upi_payments (
+
+                payment_id SERIAL PRIMARY KEY,
+
+                user_id INTEGER NOT NULL,
+
+                loan_id INTEGER,
+
+                upi_id VARCHAR(100) NOT NULL,
+
+                amount NUMERIC(15,2) NOT NULL,
+
+                transaction_id VARCHAR(100) UNIQUE NOT NULL,
+
+                status VARCHAR(30) DEFAULT 'Demo-Pending',
+
+                payment_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                FOREIGN KEY (user_id)
+                    REFERENCES users(user_id)
+                    ON DELETE CASCADE,
+
+                FOREIGN KEY (loan_id)
+                    REFERENCES loan_applications(loan_id)
+                    ON DELETE SET NULL
+            )
+            """
+        )
+
+        admin_password = generate_password_hash(
+            "admin123"
+        )
+
+        cur.execute(
+            """
+            INSERT INTO admins
+            (
+                username,
+                password_hash
+            )
+
+            VALUES (%s, %s)
+
+            ON CONFLICT (username)
+
+            DO UPDATE SET
+                password_hash = EXCLUDED.password_hash
+            """,
+            (
+                "admin",
+                admin_password
+            )
+        )
+
+        conn.commit()
+
+        print("============================================")
+        print(" PostgreSQL tables ready!")
+        print("============================================")
+        print("Admin Username : admin")
+        print("Admin Password : admin123")
+        print("============================================")
+
+    except Exception:
+
+        if conn:
+            conn.rollback()
+
+        print()
+        print("TABLE CREATION ERROR")
+        traceback.print_exc()
+        print()
+
+        raise
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+app = Flask(__name__)
+
+app.secret_key = APP_SECRET_KEY
+
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+STYLE = """
+<style>
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, Helvetica, sans-serif;
+    background: #f1f5f9;
+    color: #1e293b;
+}
+
+.navbar {
+    background: #0f172a;
+    color: white;
+    padding: 18px 40px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+}
+
+.navbar a {
+    color: white;
+    text-decoration: none;
+    margin-left: 18px;
+    font-size: 14px;
+}
+
+.navbar a:hover {
+    color: #60a5fa;
+}
+
+.container {
+    max-width: 1100px;
+    margin: 35px auto;
+    padding: 20px;
+}
+
+.card {
+    background: white;
+    padding: 30px;
+    border-radius: 15px;
+    box-shadow: 0 5px 20px rgba(0,0,0,0.08);
+    margin-bottom: 25px;
+}
+
+label {
+    font-weight: 600;
+    display: block;
+    margin-top: 8px;
+}
+
+input,
+select,
+textarea {
+    width: 100%;
+    padding: 13px;
+    margin: 8px 0 18px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 15px;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+    outline: none;
+    border-color: #2563eb;
+    box-shadow: 0 0 0 2px rgba(37,99,235,0.1);
+}
+
+button,
+.btn {
+    background: #2563eb;
+    color: white;
+    border: none;
+    padding: 12px 20px;
+    border-radius: 8px;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-block;
+    font-size: 14px;
+    margin-right: 5px;
+}
+
+button:hover,
+.btn:hover {
+    background: #1d4ed8;
+}
+
+.btn-success {
+    background: #16a34a;
+}
+
+.btn-success:hover {
+    background: #15803d;
+}
+
+.btn-danger {
+    background: #dc2626;
+}
+
+.btn-danger:hover {
+    background: #b91c1c;
+}
+
+.btn-dark {
+    background: #334155;
+}
+
+.btn-orange {
+    background: #ea580c;
+}
+
+.btn-orange:hover {
+    background: #c2410c;
+}
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 20px;
+}
+
+.stat {
+    background: #eff6ff;
+    padding: 25px;
+    border-radius: 12px;
+    text-align: center;
+}
+
+.stat h2 {
+    color: #2563eb;
+    font-size: 30px;
+    margin: 5px;
+}
+
+.table-wrapper {
+    overflow-x: auto;
+    width: 100%;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    background: white;
+    min-width: 700px;
+}
+
+th,
+td {
+    padding: 12px;
+    border-bottom: 1px solid #e2e8f0;
+    text-align: left;
+}
+
+th {
+    background: #0f172a;
+    color: white;
+}
+
+.badge {
+    padding: 6px 12px;
+    border-radius: 20px;
+    color: white;
+    display: inline-block;
+    font-size: 13px;
+}
+
+.pending {
+    background: #f59e0b;
+}
+
+.approved {
+    background: #16a34a;
+}
+
+.rejected {
+    background: #dc2626;
+}
+
+.alert {
+    padding: 15px;
+    background: #dbeafe;
+    border-radius: 8px;
+    margin-bottom: 20px;
+    color: #1e40af;
+}
+
+.error {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.success {
+    background: #dcfce7;
+    color: #166534;
+}
+
+.profile-item {
+    padding: 14px;
+    background: #f8fafc;
+    border-radius: 8px;
+    margin-bottom: 10px;
+}
+
+.profile-item b {
+    display: inline-block;
+    width: 150px;
+}
+
+.loan-card {
+    border-left: 5px solid #2563eb;
+}
+
+.small-text {
+    color: #64748b;
+    font-size: 13px;
+}
+
+hr {
+    border: 0;
+    border-top: 1px solid #e2e8f0;
+    margin: 25px 0;
+}
+
+@media (max-width: 768px) {
+
+    .navbar {
+        padding: 15px;
+        flex-direction: column;
+        align-items: flex-start;
+    }
+
+    .navbar div {
+        width: 100%;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+
+    .navbar a {
+        margin-left: 0;
+        background: #1e293b;
+        padding: 8px 10px;
+        border-radius: 6px;
+    }
+
+    .container {
+        margin: 10px;
+        padding: 10px;
+    }
+
+    .card {
+        padding: 20px;
+        border-radius: 12px;
+    }
+
+    .grid {
+        grid-template-columns: 1fr;
+        gap: 12px;
+    }
+
+    input,
+    select,
+    textarea {
+        font-size: 16px;
+    }
+
+    button,
+    .btn {
+        width: 100%;
+        text-align: center;
+        margin-top: 8px;
+    }
+
+    .profile-item b {
+        display: block;
+        width: auto;
+        margin-bottom: 5px;
+    }
+
+    h1 {
+        font-size: 25px;
+    }
+
+    h2 {
+        font-size: 20px;
+    }
+}
+
+</style>
+"""
+
+def is_valid_pan(pan):
+    """
+    Indian PAN basic format:
+    ABCDE1234F
+    """
+
+    return bool(
+        re.fullmatch(
+            r"[A-Z]{5}[0-9]{4}[A-Z]",
+            pan
+        )
+    )
+
+
+def is_valid_upi(upi):
+    """
+    Basic UPI format validation.
+    """
+
+    return bool(
+        re.fullmatch(
+            r"[A-Za-z0-9._-]{2,100}@[A-Za-z]{2,50}",
+            upi
+        )
+    )
+
+
+def positive_decimal(value, field_name):
+
+    try:
+
+        number = Decimal(str(value))
+
+    except (InvalidOperation, ValueError, TypeError):
+
+        raise ValueError(
+            f"Invalid {field_name}."
+        )
+
+    if number <= 0:
+
+        raise ValueError(
+            f"{field_name} must be greater than 0."
+        )
+
+    return number
+
+
+def positive_integer(value, field_name):
+
+    try:
+
+        number = int(value)
+
+    except (ValueError, TypeError):
+
+        raise ValueError(
+            f"Invalid {field_name}."
+        )
+
+    if number <= 0:
+
+        raise ValueError(
+            f"{field_name} must be greater than 0."
+        )
+
+    return number
+
+
+def current_user_required():
+
+    return "user_id" in session
+
+
+def current_admin_required():
+
+    return "admin_id" in session
+
+
+# ============================================================
+# HOME
+# ============================================================
+
+@app.route("/")
+def home():
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>
+                Share Market Loan Management
+            </title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>📈 Share Loan Management</b>
+
+            <div>
+
+                <a href="/user-login">
+                    User Login
+                </a>
+
+                <a href="/register">
+                    Register
+                </a>
+
+                <a href="/admin-login">
+                    Admin
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <div class="card"
+                 style="text-align:center;">
+
+                <h1>
+                    Share Market Loan Management System
+                </h1>
+
+                <p>
+                    Apply for a loan against your
+                    share market holdings.
+                </p>
+
+                <br>
+
+                <a class="btn"
+                   href="/register">
+
+                    Create User Account
+
+                </a>
+
+                <a class="btn btn-dark"
+                   href="/user-login">
+
+                    User Login
+
+                </a>
+
+                <a class="btn btn-success"
+                   href="/admin-login">
+
+                    Admin Login
+
+                </a>
+
+            </div>
+
+
+            <div class="grid">
+
+                <div class="stat">
+
+                    <h2>👤</h2>
+
+                    <p>
+                        User Profile
+                    </p>
+
+                </div>
+
+
+                <div class="stat">
+
+                    <h2>💰</h2>
+
+                    <p>
+                        Loan Management
+                    </p>
+
+                </div>
+
+
+                <div class="stat">
+
+                    <h2>📄</h2>
+
+                    <p>
+                        Approval PDF
+                    </p>
+
+                </div>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE
+    )
+
+
+# ============================================================
+# REGISTER
+# ============================================================
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+
+    message = ""
+    error = ""
+
+    if request.method == "POST":
+
+        name = request.form.get(
+            "name",
+            ""
+        ).strip()
+
+        email = request.form.get(
+            "email",
+            ""
+        ).strip().lower()
+
+        phone = request.form.get(
+            "phone",
+            ""
+        ).strip()
+
+        password = request.form.get(
+            "password",
+            ""
+        )
+
+        if not name or not email or not phone or not password:
+
+            error = "All fields are required."
+
+        elif len(name) > 100:
+
+            error = "Name is too long."
+
+        elif len(phone) < 10 or len(phone) > 15:
+
+            error = "Enter a valid mobile number."
+
+        elif len(password) < 6:
+
+            error = "Password must be at least 6 characters."
+
+        else:
+
+            conn = None
+            cur = None
+
+            try:
+
+                conn = get_connection()
+                cur = conn.cursor()
+
+                cur.execute(
+                    """
+                    INSERT INTO users
+                    (
+                        full_name,
+                        email,
+                        phone,
+                        password_hash
+                    )
+
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (
+                        name,
+                        email,
+                        phone,
+                        generate_password_hash(password)
+                    )
+                )
+
+                conn.commit()
+
+                message = (
+                    "Registration successful! "
+                    "Please login."
+                )
+
+            except UniqueViolation:
+
+                if conn:
+                    conn.rollback()
+
+                error = "Email already registered."
+
+            except Exception:
+
+                if conn:
+                    conn.rollback()
+
+                traceback.print_exc()
+
+                error = (
+                    "Registration failed. "
+                    "Check server console."
+                )
+
+            finally:
+
+                if cur:
+                    cur.close()
+
+                if conn:
+                    conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>User Registration</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>📈 Share Loan Management</b>
+
+            <a href="/">
+                Home
+            </a>
+
+        </div>
+
+
+        <div class="container">
+
+            <div class="card">
+
+                <h2>
+                    👤 User Registration
+                </h2>
+
+
+                {% if message %}
+
+                <div class="alert success">
+                    {{ message }}
+                </div>
+
+                {% endif %}
+
+
+                {% if error %}
+
+                <div class="alert error">
+                    {{ error }}
+                </div>
+
+                {% endif %}
+
+
+                <form method="POST">
+
+                    <label>
+                        Full Name
+                    </label>
+
+                    <input
+                        type="text"
+                        name="name"
+                        maxlength="100"
+                        required>
+
+
+                    <label>
+                        Email
+                    </label>
+
+                    <input
+                        type="email"
+                        name="email"
+                        required>
+
+
+                    <label>
+                        Mobile Number
+                    </label>
+
+                    <input
+                        type="text"
+                        name="phone"
+                        maxlength="15"
+                        required>
+
+
+                    <label>
+                        Password
+                    </label>
+
+                    <input
+                        type="password"
+                        name="password"
+                        minlength="6"
+                        required>
+
+
+                    <button type="submit">
+                        Register
+                    </button>
+
+                </form>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        message=message,
+        error=error
+    )
+
+
+# ============================================================
+# USER LOGIN
+# ============================================================
+
+@app.route("/user-login", methods=["GET", "POST"])
+def user_login():
+
+    message = ""
+
+    if request.method == "POST":
+
+        email = request.form.get(
+            "email",
+            ""
+        ).strip().lower()
+
+        password = request.form.get(
+            "password",
+            ""
+        )
+
+        conn = None
+        cur = None
+
+        try:
+
+            conn = get_connection()
+            cur = conn.cursor()
+
+            cur.execute(
+                """
+                SELECT
+                    user_id,
+                    full_name,
+                    password_hash
+
+                FROM users
+
+                WHERE email = %s
+                """,
+                (email,)
+            )
+
+            user = cur.fetchone()
+
+        except Exception:
+
+            traceback.print_exc()
+
+            user = None
+
+            message = (
+                "Database error. "
+                "Check server console."
+            )
+
+        finally:
+
+            if cur:
+                cur.close()
+
+            if conn:
+                conn.close()
+
+
+        if not message:
+
+            if user and check_password_hash(
+                user[2],
+                password
+            ):
+
+                session.clear()
+
+                session["user_id"] = user[0]
+                session["user_name"] = user[1]
+
+                return redirect(
+                    "/user-dashboard"
+                )
+
+            else:
+
+                message = (
+                    "Invalid email or password."
+                )
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>User Login</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>📈 Share Loan Management</b>
+
+            <a href="/">
+                Home
+            </a>
+
+        </div>
+
+
+        <div class="container">
+
+            <div class="card">
+
+                <h2>
+                    🔐 User Login
+                </h2>
+
+
+                {% if message %}
+
+                <div class="alert error">
+                    {{ message }}
+                </div>
+
+                {% endif %}
+
+
+                <form method="POST">
+
+                    <label>
+                        Email
+                    </label>
+
+                    <input
+                        type="email"
+                        name="email"
+                        required>
+
+
+                    <label>
+                        Password
+                    </label>
+
+                    <input
+                        type="password"
+                        name="password"
+                        required>
+
+
+                    <button type="submit">
+                        Login
+                    </button>
+
+                </form>
+
+
+                <br>
+
+                <a href="/register">
+                    Create new account
+                </a>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        message=message
+    )
+
+
+# ============================================================
+# USER DASHBOARD
+# ============================================================
+
+@app.route("/user-dashboard")
+def user_dashboard():
+
+    if not current_user_required():
+
+        return redirect("/user-login")
+
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT
+                COUNT(*),
+
+                COUNT(*) FILTER (
+                    WHERE status = 'Pending'
+                ),
+
+                COUNT(*) FILTER (
+                    WHERE status = 'Approved'
+                ),
+
+                COUNT(*) FILTER (
+                    WHERE status = 'Rejected'
+                )
+
+            FROM loan_applications
+
+            WHERE user_id = %s
+            """,
+            (session["user_id"],)
+        )
+
+        stats = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT
+                full_name,
+                upi_id
+
+            FROM users
+
+            WHERE user_id = %s
+            """,
+            (session["user_id"],)
+        )
+
+        profile = cur.fetchone()
+
+    except Exception:
+
+        traceback.print_exc()
+
+        return """
+        <h2>Database error.</h2>
+        <p>Check the Python console.</p>
+        """
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>User Dashboard</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                📈 User Dashboard
+            </b>
+
+            <div>
+
+                <a href="/user-profile">
+                    Profile
+                </a>
+
+                <a href="/apply-loan">
+                    Apply Loan
+                </a>
+
+                <a href="/my-loans">
+                    My Loans
+                </a>
+
+                <a href="/loan-history">
+                    History
+                </a>
+
+                <a href="/upi">
+                    UPI
+                </a>
+
+                <a href="/logout">
+                    Logout
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <h1>
+                Welcome, {{ name }} 👋
+            </h1>
+
+
+            <div class="grid">
+
+                <div class="stat">
+
+                    <h2>
+                        {{ stats[0] }}
+                    </h2>
+
+                    <p>
+                        Total Applications
+                    </p>
+
+                </div>
+
+
+                <div class="stat">
+
+                    <h2>
+                        {{ stats[1] }}
+                    </h2>
+
+                    <p>
+                        Pending
+                    </p>
+
+                </div>
+
+
+                <div class="stat">
+
+                    <h2>
+                        {{ stats[2] }}
+                    </h2>
+
+                    <p>
+                        Approved
+                    </p>
+
+                </div>
+
+            </div>
+
+
+            <br>
+
+
+            <div class="card">
+
+                <h2>
+                    Quick Actions
+                </h2>
+
+                <a class="btn"
+                   href="/apply-loan">
+
+                    💰 Apply New Loan
+
+                </a>
+
+                <a class="btn btn-dark"
+                   href="/my-loans">
+
+                    📋 My Loans
+
+                </a>
+
+                <a class="btn btn-success"
+                   href="/user-profile">
+
+                    👤 My Profile
+
+                </a>
+
+                <a class="btn btn-orange"
+                   href="/upi">
+
+                    💳 UPI
+
+                </a>
+
+            </div>
+
+
+            <div class="card">
+
+                <h2>
+                    Account Information
+                </h2>
+
+                <p>
+                    <b>Name:</b>
+                    {{ profile[0] }}
+                </p>
+
+                <p>
+                    <b>UPI ID:</b>
+                    {{ profile[1] or "Not Added" }}
+                </p>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        name=session["user_name"],
+        stats=stats,
+        profile=profile
+    )
+
+
+# ============================================================
+# USER PROFILE
+# ============================================================
+
+@app.route("/user-profile", methods=["GET", "POST"])
+def user_profile():
+
+    if not current_user_required():
+
+        return redirect("/user-login")
+
+
+    message = ""
+    error = ""
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+
+        if request.method == "POST":
+
+            name = request.form.get(
+                "name",
+                ""
+            ).strip()
+
+            phone = request.form.get(
+                "phone",
+                ""
+            ).strip()
+
+            upi_id = request.form.get(
+                "upi_id",
+                ""
+            ).strip()
+
+
+            if not name:
+
+                error = "Name is required."
+
+            elif not phone:
+
+                error = "Phone number is required."
+
+            elif upi_id and not is_valid_upi(upi_id):
+
+                error = (
+                    "Invalid UPI ID format. "
+                    "Example: example@upi"
+                )
+
+            else:
+
+                cur.execute(
+                    """
+                    UPDATE users
+
+                    SET
+                        full_name = %s,
+                        phone = %s,
+                        upi_id = %s
+
+                    WHERE user_id = %s
+                    """,
+                    (
+                        name,
+                        phone,
+                        upi_id or None,
+                        session["user_id"]
+                    )
+                )
+
+                conn.commit()
+
+                session["user_name"] = name
+
+                message = (
+                    "Profile updated successfully."
+                )
+
+
+        cur.execute(
+            """
+            SELECT
+                user_id,
+                full_name,
+                email,
+                phone,
+                upi_id,
+                created_at
+
+            FROM users
+
+            WHERE user_id = %s
+            """,
+            (session["user_id"],)
+        )
+
+        user = cur.fetchone()
+
+    except Exception:
+
+        if conn:
+            conn.rollback()
+
+        traceback.print_exc()
+
+        error = (
+            "Profile operation failed."
+        )
+
+        user = None
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    if not user:
+
+        return """
+        <h2>User not found.</h2>
+        <a href="/logout">Login again</a>
+        """
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>My Profile</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                👤 My Profile
+            </b>
+
+            <div>
+
+                <a href="/user-dashboard">
+                    Dashboard
+                </a>
+
+                <a href="/change-password">
+                    Change Password
+                </a>
+
+                <a href="/logout">
+                    Logout
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <div class="card">
+
+                <h2>
+                    👤 User Profile
+                </h2>
+
+
+                {% if message %}
+
+                <div class="alert success">
+                    {{ message }}
+                </div>
+
+                {% endif %}
+
+
+                {% if error %}
+
+                <div class="alert error">
+                    {{ error }}
+                </div>
+
+                {% endif %}
+
+
+                <form method="POST">
+
+                    <label>
+                        User ID
+                    </label>
+
+                    <input
+                        value="{{ user[0] }}"
+                        disabled>
+
+
+                    <label>
+                        Full Name
+                    </label>
+
+                    <input
+                        type="text"
+                        name="name"
+                        value="{{ user[1] }}"
+                        required>
+
+
+                    <label>
+                        Email
+                    </label>
+
+                    <input
+                        value="{{ user[2] }}"
+                        disabled>
+
+
+                    <label>
+                        Mobile Number
+                    </label>
+
+                    <input
+                        type="text"
+                        name="phone"
+                        value="{{ user[3] }}"
+                        required>
+
+
+                    <label>
+                        UPI ID
+                    </label>
+
+                    <input
+                        type="text"
+                        name="upi_id"
+                        value="{{ user[4] or '' }}"
+                        placeholder="example@upi">
+
+
+                    <button type="submit">
+                        Save Profile
+                    </button>
+
+                </form>
+
+
+                <br>
+
+                <a class="btn btn-dark"
+                   href="/change-password">
+
+                    🔐 Change Password
+
+                </a>
+
+            </div>
+
+
+            <div class="card">
+
+                <h2>
+                    Account Information
+                </h2>
+
+                <div class="profile-item">
+
+                    <b>Registered:</b>
+
+                    {{ user[5] }}
+
+                </div>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        user=user,
+        message=message,
+        error=error
+    )
+
+
+# ============================================================
+# CHANGE PASSWORD
+# ============================================================
+
+@app.route("/change-password", methods=["GET", "POST"])
+def change_password():
+
+    if not current_user_required():
+
+        return redirect("/user-login")
+
+
+    message = ""
+    error = ""
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+
+        if request.method == "POST":
+
+            old_password = request.form.get(
+                "old_password",
+                ""
+            )
+
+            new_password = request.form.get(
+                "new_password",
+                ""
+            )
+
+            confirm_password = request.form.get(
+                "confirm_password",
+                ""
+            )
+
+
+            cur.execute(
+                """
+                SELECT password_hash
+
+                FROM users
+
+                WHERE user_id = %s
+                """,
+                (session["user_id"],)
+            )
+
+            user = cur.fetchone()
+
+
+            if not user:
+
+                error = "User not found."
+
+            elif not check_password_hash(
+                user[0],
+                old_password
+            ):
+
+                error = (
+                    "Current password is incorrect."
+                )
+
+            elif len(new_password) < 6:
+
+                error = (
+                    "Password must be at least 6 characters."
+                )
+
+            elif new_password != confirm_password:
+
+                error = (
+                    "New passwords do not match."
+                )
+
+            else:
+
+                cur.execute(
+                    """
+                    UPDATE users
+
+                    SET password_hash = %s
+
+                    WHERE user_id = %s
+                    """,
+                    (
+                        generate_password_hash(
+                            new_password
+                        ),
+                        session["user_id"]
+                    )
+                )
+
+                conn.commit()
+
+                message = (
+                    "Password changed successfully."
+                )
+
+    except Exception:
+
+        if conn:
+            conn.rollback()
+
+        traceback.print_exc()
+
+        error = (
+            "Password change failed."
+        )
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>Change Password</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                🔐 Change Password
+            </b>
+
+            <a href="/user-dashboard">
+                Dashboard
+            </a>
+
+        </div>
+
+
+        <div class="container">
+
+            <div class="card">
+
+                <h2>
+                    Change Password
+                </h2>
+
+
+                {% if message %}
+
+                <div class="alert success">
+                    {{ message }}
+                </div>
+
+                {% endif %}
+
+
+                {% if error %}
+
+                <div class="alert error">
+                    {{ error }}
+                </div>
+
+                {% endif %}
+
+
+                <form method="POST">
+
+                    <label>
+                        Current Password
+                    </label>
+
+                    <input
+                        type="password"
+                        name="old_password"
+                        required>
+
+
+                    <label>
+                        New Password
+                    </label>
+
+                    <input
+                        type="password"
+                        name="new_password"
+                        minlength="6"
+                        required>
+
+
+                    <label>
+                        Confirm New Password
+                    </label>
+
+                    <input
+                        type="password"
+                        name="confirm_password"
+                        minlength="6"
+                        required>
+
+
+                    <button type="submit">
+                        Change Password
+                    </button>
+
+                </form>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        message=message,
+        error=error
+    )
+
+
+# ============================================================
+# APPLY LOAN
+# ============================================================
+
+@app.route("/apply-loan", methods=["GET", "POST"])
+def apply_loan():
+
+    if not current_user_required():
+
+        return redirect("/user-login")
+
+
+    error = ""
+
+    if request.method == "POST":
+
+        pan = request.form.get(
+            "pan",
+            ""
+        ).strip().upper()
+
+        demat = request.form.get(
+            "demat",
+            ""
+        ).strip()
+
+        share_value = request.form.get(
+            "share_value",
+            ""
+        )
+
+        loan_amount = request.form.get(
+            "loan_amount",
+            ""
+        )
+
+        interest = request.form.get(
+            "interest",
+            ""
+        )
+
+        tenure = request.form.get(
+            "tenure",
+            ""
+        )
+
+        purpose = request.form.get(
+            "purpose",
+            ""
+        ).strip()
+
+
+        try:
+
+            if not is_valid_pan(pan):
+
+                raise ValueError(
+                    "Invalid PAN format. Example: ABCDE1234F"
+                )
+
+            if not demat:
+
+                raise ValueError(
+                    "Demat account number is required."
+                )
+
+            if not purpose:
+
+                raise ValueError(
+                    "Loan purpose is required."
+                )
+
+            share_value_decimal = positive_decimal(
+                share_value,
+                "Share value"
+            )
+
+            loan_amount_decimal = positive_decimal(
+                loan_amount,
+                "Loan amount"
+            )
+
+            interest_decimal = Decimal(
+                str(interest)
+            )
+
+            if interest_decimal < 0:
+
+                raise ValueError(
+                    "Interest rate cannot be negative."
+                )
+
+            tenure_int = positive_integer(
+                tenure,
+                "Tenure"
+            )
+
+
+            conn = get_connection()
+            cur = conn.cursor()
+
+
+            cur.execute(
+                """
+                INSERT INTO loan_applications
+                (
+                    user_id,
+                    pan_number,
+                    demat_number,
+                    share_value,
+                    requested_loan_amount,
+                    interest_rate,
+                    tenure_months,
+                    loan_purpose
+                )
+
+                VALUES
+                (%s,%s,%s,%s,%s,%s,%s,%s)
+
+                RETURNING loan_id
+                """,
+                (
+                    session["user_id"],
+                    pan,
+                    demat,
+                    share_value_decimal,
+                    loan_amount_decimal,
+                    interest_decimal,
+                    tenure_int,
+                    purpose
+                )
+            )
+
+
+            loan_id = cur.fetchone()[0]
+
+
+            cur.execute(
+                """
+                INSERT INTO loan_history
+                (
+                    loan_id,
+                    old_status,
+                    new_status,
+                    remark
+                )
+
+                VALUES
+                (%s,%s,%s,%s)
+                """,
+                (
+                    loan_id,
+                    None,
+                    "Pending",
+                    "Loan application submitted."
+                )
+            )
+
+
+            conn.commit()
+
+            cur.close()
+            conn.close()
+
+
+            return redirect("/my-loans")
+
+
+        except ValueError as e:
+
+            error = str(e)
+
+        except Exception:
+
+            traceback.print_exc()
+
+            error = (
+                "Loan application failed. "
+                "Check server console."
+            )
+
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>Apply Loan</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                📈 Share Loan
+            </b>
+
+            <div>
+
+                <a href="/user-dashboard">
+                    Dashboard
+                </a>
+
+                <a href="/my-loans">
+                    My Loans
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <div class="card">
+
+                <h2>
+                    💰 Share Market Loan Application
+                </h2>
+
+
+                {% if error %}
+
+                <div class="alert error">
+                    {{ error }}
+                </div>
+
+                {% endif %}
+
+
+                <form method="POST">
+
+                    <label>
+                        PAN Number
+                    </label>
+
+                    <input
+                        type="text"
+                        name="pan"
+                        maxlength="10"
+                        placeholder="ABCDE1234F"
+                        style="text-transform:uppercase;"
+                        required>
+
+
+                    <label>
+                        Demat Account Number
+                    </label>
+
+                    <input
+                        type="text"
+                        name="demat"
+                        maxlength="50"
+                        placeholder="DEMO123456789"
+                        required>
+
+
+                    <label>
+                        Current Share Value (Rs.)
+                    </label>
+
+                    <input
+                        type="number"
+                        name="share_value"
+                        min="1"
+                        step="0.01"
+                        required>
+
+
+                    <label>
+                        Required Loan Amount (Rs.)
+                    </label>
+
+                    <input
+                        type="number"
+                        name="loan_amount"
+                        min="1"
+                        step="0.01"
+                        required>
+
+
+                    <label>
+                        Interest Rate (%)
+                    </label>
+
+                    <input
+                        type="number"
+                        name="interest"
+                        step="0.01"
+                        min="0"
+                        required>
+
+
+                    <label>
+                        Loan Tenure (Months)
+                    </label>
+
+                    <input
+                        type="number"
+                        name="tenure"
+                        min="1"
+                        required>
+
+
+                    <label>
+                        Loan Purpose
+                    </label>
+
+                    <textarea
+                        name="purpose"
+                        rows="4"
+                        required></textarea>
+
+
+                    <button type="submit">
+                        Submit Loan Application
+                    </button>
+
+                </form>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        error=error
+    )
+
+
+# ============================================================
+# MY LOANS
+# ============================================================
+
+@app.route("/my-loans")
+def my_loans():
+
+    if not current_user_required():
+
+        return redirect("/user-login")
+
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT
+                loan_id,
+                pan_number,
+                demat_number,
+                share_value,
+                requested_loan_amount,
+                interest_rate,
+                tenure_months,
+                loan_purpose,
+                status,
+                admin_remark,
+                applied_at,
+                updated_at
+
+            FROM loan_applications
+
+            WHERE user_id = %s
+
+            ORDER BY loan_id DESC
+            """,
+            (session["user_id"],)
+        )
+
+        loans = cur.fetchall()
+
+    except Exception:
+
+        traceback.print_exc()
+
+        return """
+        <h2>Database error.</h2>
+        <p>Check the Python console.</p>
+        """
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>My Loans</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                📋 My Loan Applications
+            </b>
+
+            <div>
+
+                <a href="/user-dashboard">
+                    Dashboard
+                </a>
+
+                <a href="/apply-loan">
+                    Apply Loan
+                </a>
+
+                <a href="/loan-history">
+                    History
+                </a>
+
+                <a href="/logout">
+                    Logout
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <h1>
+                My Loan Applications
+            </h1>
+
+
+            {% if not loans %}
+
+            <div class="card">
+
+                No loan applications found.
+
+                <br><br>
+
+                <a class="btn"
+                   href="/apply-loan">
+
+                    Apply New Loan
+
+                </a>
+
+            </div>
+
+            {% endif %}
+
+
+            {% for loan in loans %}
+
+            <div class="card loan-card">
+
+                <h2>
+                    Loan #{{ loan[0] }}
+                </h2>
+
+                <p>
+                    <b>PAN:</b>
+                    {{ loan[1] }}
+                </p>
+
+                <p>
+                    <b>Demat:</b>
+                    {{ loan[2] }}
+                </p>
+
+                <p>
+                    <b>Share Value:</b>
+                    Rs.{{ "{:,.2f}".format(loan[3]|float) }}
+                </p>
+
+                <p>
+                    <b>Loan Amount:</b>
+                    Rs.{{ "{:,.2f}".format(loan[4]|float) }}
+                </p>
+
+                <p>
+                    <b>Interest:</b>
+                    {{ loan[5] }}%
+                </p>
+
+                <p>
+                    <b>Tenure:</b>
+                    {{ loan[6] }} months
+                </p>
+
+                <p>
+                    <b>Purpose:</b>
+                    {{ loan[7] }}
+                </p>
+
+                <p>
+
+                    <b>Status:</b>
+
+                    {% if loan[8] == "Approved" %}
+
+                    <span class="badge approved">
+                        Approved
+                    </span>
+
+                    {% elif loan[8] == "Rejected" %}
+
+                    <span class="badge rejected">
+                        Rejected
+                    </span>
+
+                    {% else %}
+
+                    <span class="badge pending">
+                        Pending
+                    </span>
+
+                    {% endif %}
+
+                </p>
+
+
+                <p>
+
+                    <b>Admin Remark:</b>
+
+                    {{ loan[9] or "-" }}
+
+                </p>
+
+
+                <p>
+                    <b>Applied:</b>
+                    {{ loan[10] }}
+                </p>
+
+
+                {% if loan[8] == "Approved" %}
+
+                <hr>
+
+                <a
+                    class="btn btn-success"
+                    href="/loan-approval-pdf/{{ loan[0] }}">
+
+                    📄 Download Approval Letter
+
+                </a>
+
+
+                <a
+                    class="btn btn-orange"
+                    href="/upi?loan_id={{ loan[0] }}">
+
+                    💳 UPI Payment
+
+                </a>
+
+                {% endif %}
+
+
+            </div>
+
+            {% endfor %}
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        loans=loans
+    )
+
+
+# ============================================================
+# LOAN HISTORY
+# ============================================================
+
+@app.route("/loan-history")
+def loan_history():
+
+    if not current_user_required():
+
+        return redirect("/user-login")
+
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT
+                h.history_id,
+                h.loan_id,
+                h.old_status,
+                h.new_status,
+                h.remark,
+                h.changed_at
+
+            FROM loan_history h
+
+            JOIN loan_applications l
+                ON h.loan_id = l.loan_id
+
+            WHERE l.user_id = %s
+
+            ORDER BY h.history_id DESC
+            """,
+            (session["user_id"],)
+        )
+
+        history = cur.fetchall()
+
+    except Exception:
+
+        traceback.print_exc()
+
+        return """
+        <h2>Database error.</h2>
+        <p>Check the Python console.</p>
+        """
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>Loan History</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                📜 Loan History
+            </b>
+
+            <div>
+
+                <a href="/user-dashboard">
+                    Dashboard
+                </a>
+
+                <a href="/my-loans">
+                    My Loans
+                </a>
+
+                <a href="/logout">
+                    Logout
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <h1>
+                Loan Status History
+            </h1>
+
+
+            {% if not history %}
+
+            <div class="card">
+                No history found.
+            </div>
+
+            {% endif %}
+
+
+            {% for item in history %}
+
+            <div class="card">
+
+                <h2>
+                    Loan #{{ item[1] }}
+                </h2>
+
+                <p>
+
+                    <b>Previous Status:</b>
+
+                    {{ item[2] or "New Application" }}
+
+                </p>
+
+
+                <p>
+
+                    <b>New Status:</b>
+
+                    {% if item[3] == "Approved" %}
+
+                    <span class="badge approved">
+                        Approved
+                    </span>
+
+                    {% elif item[3] == "Rejected" %}
+
+                    <span class="badge rejected">
+                        Rejected
+                    </span>
+
+                    {% else %}
+
+                    <span class="badge pending">
+                        Pending
+                    </span>
+
+                    {% endif %}
+
+                </p>
+
+
+                <p>
+
+                    <b>Remark:</b>
+
+                    {{ item[4] or "-" }}
+
+                </p>
+
+
+                <p>
+
+                    <b>Date:</b>
+
+                    {{ item[5] }}
+
+                </p>
+
+            </div>
+
+            {% endfor %}
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        history=history
+    )
+
+
+# ============================================================
+# LOAN APPROVAL PDF
+# ============================================================
+
+@app.route("/loan-approval-pdf/<int:loan_id>")
+def loan_approval_pdf(loan_id):
+
+    if not current_user_required():
+
+        return redirect("/user-login")
+
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT
+
+                l.loan_id,
+                u.full_name,
+                u.email,
+                u.phone,
+                l.pan_number,
+                l.demat_number,
+                l.share_value,
+                l.requested_loan_amount,
+                l.interest_rate,
+                l.tenure_months,
+                l.loan_purpose,
+                l.status,
+                l.admin_remark,
+                l.applied_at,
+                l.updated_at
+
+            FROM loan_applications l
+
+            JOIN users u
+                ON l.user_id = u.user_id
+
+            WHERE
+                l.loan_id = %s
+                AND l.user_id = %s
+            """,
+            (
+                loan_id,
+                session["user_id"]
+            )
+        )
+
+        loan = cur.fetchone()
+
+    except Exception:
+
+        traceback.print_exc()
+
+        return """
+        <h2>Database error.</h2>
+        <p>Check the Python console.</p>
+        """
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    if not loan:
+
+        return """
+        <h2>Loan application not found.</h2>
+        <a href="/my-loans">
+            Back
+        </a>
+        """, 404
+
+
+    if loan[11] != "Approved":
+
+        return """
+        <h2>Approval Letter Not Available</h2>
+
+        <p>
+            This loan is not approved yet.
+        </p>
+
+        <a href="/my-loans">
+            Back to My Loans
+        </a>
+        """, 400
+
+
+    buffer = BytesIO()
+
+    pdf = canvas.Canvas(
+        buffer,
+        pagesize=A4
+    )
+
+    width, height = A4
+
+
+    # ========================================================
+    # HEADER
+    # ========================================================
+
+    pdf.setFillColor(
+        colors.HexColor("#0f172a")
+    )
+
+    pdf.rect(
+        0,
+        height - 100,
+        width,
+        100,
+        fill=1,
+        stroke=0
+    )
+
+
+    pdf.setFillColor(
+        colors.white
+    )
+
+    pdf.setFont(
+        "Helvetica-Bold",
+        20
+    )
+
+    pdf.drawString(
+        50,
+        height - 55,
+        "SHARE MARKET LOAN"
+    )
+
+
+    pdf.setFont(
+        "Helvetica",
+        11
+    )
+
+    pdf.drawString(
+        50,
+        height - 75,
+        "Loan Management System"
+    )
+
+
+    # ========================================================
+    # TITLE
+    # ========================================================
+
+    pdf.setFillColor(
+        colors.HexColor("#0f172a")
+    )
+
+    pdf.setFont(
+        "Helvetica-Bold",
+        18
+    )
+
+    pdf.drawCentredString(
+        width / 2,
+        height - 145,
+        "LOAN APPROVAL LETTER"
+    )
+
+
+    # ========================================================
+    # APPROVED BADGE
+    # ========================================================
+
+    pdf.setFillColor(
+        colors.HexColor("#16a34a")
+    )
+
+    pdf.roundRect(
+        width - 180,
+        height - 190,
+        120,
+        30,
+        8,
+        fill=1,
+        stroke=0
+    )
+
+
+    pdf.setFillColor(
+        colors.white
+    )
+
+    pdf.setFont(
+        "Helvetica-Bold",
+        12
+    )
+
+    pdf.drawCentredString(
+        width - 120,
+        height - 180,
+        "APPROVED"
+    )
+
+
+    y = height - 230
+
+
+    # ========================================================
+    # APPLICANT DETAILS
+    # ========================================================
+
+    pdf.setFillColor(
+        colors.black
+    )
+
+    pdf.setFont(
+        "Helvetica-Bold",
+        12
+    )
+
+    pdf.drawString(
+        50,
+        y,
+        "Applicant Details"
+    )
+
+    y -= 25
+
+
+    applicant_details = [
+
+        ("Loan ID", loan[0]),
+
+        ("Applicant Name", loan[1]),
+
+        ("Email", loan[2]),
+
+        ("Mobile", loan[3]),
+
+        ("PAN Number", loan[4]),
+
+        ("Demat Number", loan[5])
+
+    ]
+
+
+    for label, value in applicant_details:
+
+        pdf.setFont(
+            "Helvetica-Bold",
+            10
+        )
+
+        pdf.drawString(
+            60,
+            y,
+            str(label) + ":"
+        )
+
+        pdf.setFont(
+            "Helvetica",
+            10
+        )
+
+        pdf.drawString(
+            180,
+            y,
+            str(value)
+        )
+
+        y -= 20
+
+
+    # ========================================================
+    # LOAN DETAILS
+    # ========================================================
+
+    y -= 15
+
+    pdf.setFont(
+        "Helvetica-Bold",
+        12
+    )
+
+    pdf.drawString(
+        50,
+        y,
+        "Loan Details"
+    )
+
+    y -= 25
+
+
+    loan_details = [
+
+        (
+            "Share Value",
+            f"Rs. {float(loan[6]):,.2f}"
+        ),
+
+        (
+            "Approved Loan Amount",
+            f"Rs. {float(loan[7]):,.2f}"
+        ),
+
+        (
+            "Interest Rate",
+            f"{loan[8]}%"
+        ),
+
+        (
+            "Tenure",
+            f"{loan[9]} Months"
+        ),
+
+        (
+            "Loan Purpose",
+            loan[10]
+        )
+
+    ]
+
+
+    for label, value in loan_details:
+
+        pdf.setFont(
+            "Helvetica-Bold",
+            10
+        )
+
+        pdf.drawString(
+            60,
+            y,
+            str(label) + ":"
+        )
+
+        pdf.setFont(
+            "Helvetica",
+            10
+        )
+
+        # Prevent very long purpose from breaking PDF
+        value_text = str(value)
+
+        if len(value_text) > 70:
+
+            value_text = value_text[:67] + "..."
+
+        pdf.drawString(
+            210,
+            y,
+            value_text
+        )
+
+        y -= 20
+
+
+    # ========================================================
+    # ADMIN REMARK
+    # ========================================================
+
+    y -= 15
+
+    pdf.setFont(
+        "Helvetica-Bold",
+        11
+    )
+
+    pdf.drawString(
+        50,
+        y,
+        "Admin Remark:"
+    )
+
+    y -= 20
+
+    pdf.setFont(
+        "Helvetica",
+        10
+    )
+
+    remark = str(
+        loan[12]
+        or "Loan application approved."
+    )
+
+    if len(remark) > 90:
+
+        remark = remark[:87] + "..."
+
+    pdf.drawString(
+        60,
+        y,
+        remark
+    )
+
+
+    # ========================================================
+    # APPROVAL DATE
+    # ========================================================
+
+    y -= 45
+
+    pdf.setFont(
+        "Helvetica-Bold",
+        10
+    )
+
+    pdf.drawString(
+        60,
+        y,
+        "Approval Date:"
+    )
+
+    pdf.setFont(
+        "Helvetica",
+        10
+    )
+
+    pdf.drawString(
+        160,
+        y,
+        str(loan[14])
+    )
+
+
+    # ========================================================
+    # FOOTER
+    # ========================================================
+
+    pdf.setStrokeColor(
+        colors.HexColor("#cbd5e1")
+    )
+
+    pdf.line(
+        50,
+        80,
+        width - 50,
+        80
+    )
+
+
+    pdf.setFont(
+        "Helvetica",
+        8
+    )
+
+    pdf.setFillColor(
+        colors.HexColor("#64748b")
+    )
+
+    pdf.drawCentredString(
+        width / 2,
+        60,
+        "System-generated demo loan approval letter."
+    )
+
+    pdf.drawCentredString(
+        width / 2,
+        45,
+        "Share Market Loan Management System"
+    )
+
+
+    pdf.save()
+
+    buffer.seek(0)
+
+
+    return send_file(
+
+        buffer,
+
+        as_attachment=True,
+
+        download_name=
+            f"Loan_Approval_{loan_id}.pdf",
+
+        mimetype="application/pdf"
+    )
+
+
+# ============================================================
+# UPI DEMO
+# ============================================================
+
+@app.route("/upi", methods=["GET", "POST"])
+def upi():
+
+    if not current_user_required():
+
+        return redirect("/user-login")
+
+
+    message = ""
+    error = ""
+
+
+    loan_id = request.args.get(
+        "loan_id",
+        type=int
+    )
+
+
+    conn = None
+    cur = None
+
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+
+        # ====================================================
+        # USER UPI
+        # ====================================================
+
+        cur.execute(
+            """
+            SELECT upi_id
+
+            FROM users
+
+            WHERE user_id = %s
+            """,
+            (session["user_id"],)
+        )
+
+        user_upi = cur.fetchone()
+
+
+        # ====================================================
+        # PAYMENT
+        # ====================================================
+
+        if request.method == "POST":
+
+            upi_id = request.form.get(
+                "upi_id",
+                ""
+            ).strip()
+
+            amount = request.form.get(
+                "amount",
+                ""
+            )
+
+            posted_loan_id = request.form.get(
+                "loan_id",
+                ""
+            ).strip()
+
+
+            if posted_loan_id:
+
+                try:
+
+                    loan_id = int(
+                        posted_loan_id
+                    )
+
+                except ValueError:
+
+                    loan_id = None
+
+
+            if not upi_id:
+
+                error = "Please enter UPI ID."
+
+            elif not is_valid_upi(upi_id):
+
+                error = (
+                    "Invalid UPI ID format. "
+                    "Example: example@upi"
+                )
+
+            elif not amount:
+
+                error = "Please enter amount."
+
+            else:
+
+                amount_decimal = positive_decimal(
+                    amount,
+                    "Amount"
+                )
+
+
+                # =================================================
+                # LOAN VALIDATION
+                # =================================================
+
+                if loan_id:
+
+                    cur.execute(
+                        """
+                        SELECT
+                            loan_id,
+                            status
+
+                        FROM loan_applications
+
+                        WHERE
+                            loan_id = %s
+                            AND user_id = %s
+                        """,
+                        (
+                            loan_id,
+                            session["user_id"]
+                        )
+                    )
+
+                    valid_loan = cur.fetchone()
+
+
+                    if not valid_loan:
+
+                        raise ValueError(
+                            "Invalid loan ID."
+                        )
+
+
+                    if valid_loan[1] != "Approved":
+
+                        raise ValueError(
+                            "UPI payment is available "
+                            "only for approved loans."
+                        )
+
+
+                # =================================================
+                # TRANSACTION ID
+                # =================================================
+
+                transaction_id = (
+                    "DEMO"
+                    +
+                    uuid.uuid4()
+                    .hex[:12]
+                    .upper()
+                )
+
+
+                # =================================================
+                # SAVE UPI ID
+                # =================================================
+
+                cur.execute(
+                    """
+                    UPDATE users
+
+                    SET upi_id = %s
+
+                    WHERE user_id = %s
+                    """,
+                    (
+                        upi_id,
+                        session["user_id"]
+                    )
+                )
+
+
+                # =================================================
+                # SAVE PAYMENT
+                # =================================================
+
+                cur.execute(
+                    """
+                    INSERT INTO upi_payments
+                    (
+                        user_id,
+                        loan_id,
+                        upi_id,
+                        amount,
+                        transaction_id,
+                        status
+                    )
+
+                    VALUES
+                    (%s,%s,%s,%s,%s,%s)
+                    """,
+                    (
+                        session["user_id"],
+                        loan_id,
+                        upi_id,
+                        amount_decimal,
+                        transaction_id,
+                        "Demo-Success"
+                    )
+                )
+
+
+                conn.commit()
+
+
+                message = (
+                    "Demo UPI payment recorded. "
+                    "Transaction ID: "
+                    + transaction_id
+                )
+
+
+        # ====================================================
+        # PAYMENT HISTORY
+        # ====================================================
+
+        cur.execute(
+            """
+            SELECT
+                payment_id,
+                loan_id,
+                upi_id,
+                amount,
+                transaction_id,
+                status,
+                payment_date
+
+            FROM upi_payments
+
+            WHERE user_id = %s
+
+            ORDER BY payment_id DESC
+            """,
+            (session["user_id"],)
+        )
+
+
+        payments = cur.fetchall()
+
+
+    except ValueError as e:
+
+        if conn:
+            conn.rollback()
+
+        error = str(e)
+
+        # Fetch payment history after rollback
+        try:
+
+            cur.execute(
+                """
+                SELECT
+                    payment_id,
+                    loan_id,
+                    upi_id,
+                    amount,
+                    transaction_id,
+                    status,
+                    payment_date
+
+                FROM upi_payments
+
+                WHERE user_id = %s
+
+                ORDER BY payment_id DESC
+                """,
+                (session["user_id"],)
+            )
+
+            payments = cur.fetchall()
+
+        except Exception:
+
+            payments = []
+
+
+    except Exception:
+
+        if conn:
+            conn.rollback()
+
+        traceback.print_exc()
+
+        error = (
+            "UPI operation failed. "
+            "Check server console."
+        )
+
+        payments = []
+
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>UPI</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                💳 UPI
+            </b>
+
+            <div>
+
+                <a href="/user-dashboard">
+                    Dashboard
+                </a>
+
+                <a href="/my-loans">
+                    My Loans
+                </a>
+
+                <a href="/logout">
+                    Logout
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+
+            <div class="card">
+
+                <h2>
+                    💳 UPI Payment
+                </h2>
+
+
+                <div class="alert">
+
+                    This is a demo UPI payment module
+                    for project/testing purposes.
+
+                    <br>
+
+                    It does not transfer real money.
+
+                </div>
+
+
+                {% if message %}
+
+                <div class="alert success">
+                    {{ message }}
+                </div>
+
+                {% endif %}
+
+
+                {% if error %}
+
+                <div class="alert error">
+                    {{ error }}
+                </div>
+
+                {% endif %}
+
+
+                <form method="POST">
+
+                    <label>
+                        UPI ID
+                    </label>
+
+                    <input
+                        type="text"
+                        name="upi_id"
+                        value="{{ user_upi[0] or '' }}"
+                        placeholder="example@upi"
+                        required>
+
+
+                    <label>
+                        Loan ID
+                    </label>
+
+                    <input
+                        type="number"
+                        value="{{ loan_id or '' }}"
+                        disabled>
+
+
+                    <input
+                        type="hidden"
+                        name="loan_id"
+                        value="{{ loan_id or '' }}">
+
+
+                    <label>
+                        Payment Amount (Rs.)
+                    </label>
+
+                    <input
+                        type="number"
+                        name="amount"
+                        min="1"
+                        step="0.01"
+                        required>
+
+
+                    <button type="submit"
+                            class="btn-orange">
+
+                        💳 Record Demo UPI Payment
+
+                    </button>
+
+                </form>
+
+            </div>
+
+
+            <div class="card">
+
+                <h2>
+                    UPI Payment History
+                </h2>
+
+
+                {% if not payments %}
+
+                <p>
+                    No UPI payment history.
+                </p>
+
+                {% else %}
+
+                <div class="table-wrapper">
+
+                    <table>
+
+                        <tr>
+
+                            <th>Payment ID</th>
+
+                            <th>Loan ID</th>
+
+                            <th>UPI ID</th>
+
+                            <th>Amount</th>
+
+                            <th>Transaction ID</th>
+
+                            <th>Status</th>
+
+                            <th>Date</th>
+
+                        </tr>
+
+
+                        {% for p in payments %}
+
+                        <tr>
+
+                            <td>
+                                {{ p[0] }}
+                            </td>
+
+                            <td>
+                                {{ p[1] or "-" }}
+                            </td>
+
+                            <td>
+                                {{ p[2] }}
+                            </td>
+
+                            <td>
+                                Rs.{{ p[3] }}
+                            </td>
+
+                            <td>
+                                {{ p[4] }}
+                            </td>
+
+                            <td>
+
+                                <span class="badge approved">
+                                    {{ p[5] }}
+                                </span>
+
+                            </td>
+
+                            <td>
+                                {{ p[6] }}
+                            </td>
+
+                        </tr>
+
+                        {% endfor %}
+
+                    </table>
+
+                </div>
+
+                {% endif %}
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        user_upi=user_upi,
+        loan_id=loan_id,
+        payments=payments,
+        message=message,
+        error=error
+    )
+
+
+# ============================================================
+# ADMIN LOGIN
+# ============================================================
+
+@app.route("/admin-login", methods=["GET", "POST"])
+def admin_login():
+
+    message = ""
+
+
+    if request.method == "POST":
+
+        username = request.form.get(
+            "username",
+            ""
+        ).strip()
+
+        password = request.form.get(
+            "password",
+            ""
+        )
+
+
+        conn = None
+        cur = None
+
+        try:
+
+            conn = get_connection()
+            cur = conn.cursor()
+
+            cur.execute(
+                """
+                SELECT
+                    admin_id,
+                    username,
+                    password_hash
+
+                FROM admins
+
+                WHERE username = %s
+                """,
+                (username,)
+            )
+
+            admin = cur.fetchone()
+
+        except Exception:
+
+            traceback.print_exc()
+
+            admin = None
+
+            message = (
+                "Database error. "
+                "Check server console."
+            )
+
+        finally:
+
+            if cur:
+                cur.close()
+
+            if conn:
+                conn.close()
+
+
+        if not message:
+
+            password_valid = False
+
+            if admin:
+
+                try:
+
+                    password_valid = check_password_hash(
+                        admin[2],
+                        password
+                    )
+
+                except Exception:
+
+                    password_valid = False
+
+
+            if password_valid:
+
+                session.clear()
+
+                session["admin_id"] = admin[0]
+                session["admin_username"] = admin[1]
+
+                return redirect(
+                    "/admin-dashboard"
+                )
+
+            else:
+
+                message = (
+                    "Invalid admin login."
+                )
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>Admin Login</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                👨‍💼 Admin Panel
+            </b>
+
+            <a href="/">
+                Home
+            </a>
+
+        </div>
+
+
+        <div class="container">
+
+            <div class="card">
+
+                <h2>
+                    👨‍💼 Admin Login
+                </h2>
+
+
+                {% if message %}
+
+                <div class="alert error">
+                    {{ message }}
+                </div>
+
+                {% endif %}
+
+
+                <form method="POST">
+
+                    <label>
+                        Username
+                    </label>
+
+                    <input
+                        type="text"
+                        name="username"
+                        autocomplete="username"
+                        required>
+
+
+                    <label>
+                        Password
+                    </label>
+
+                    <input
+                        type="password"
+                        name="password"
+                        autocomplete="current-password"
+                        required>
+
+
+                    <button type="submit">
+                        Admin Login
+                    </button>
+
+                </form>
+
+
+                <hr>
+
+
+                <p>
+                    <b>Default Admin</b>
+                </p>
+
+                <p>
+                    Username:
+                    <b>admin</b>
+                </p>
+
+                <p>
+                    Password:
+                    <b>admin123</b>
+                </p>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        message=message
+    )
+
+
+# ============================================================
+# ADMIN DASHBOARD
+# ============================================================
+
+@app.route("/admin-dashboard")
+def admin_dashboard():
+
+    if not current_admin_required():
+
+        return redirect("/admin-login")
+
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+
+        cur.execute(
+            """
+            SELECT COUNT(*)
+            FROM users
+            """
+        )
+
+        users_count = cur.fetchone()[0]
+
+
+        cur.execute(
+            """
+            SELECT COUNT(*)
+            FROM loan_applications
+            """
+        )
+
+        loans_count = cur.fetchone()[0]
+
+
+        cur.execute(
+            """
+            SELECT COUNT(*)
+
+            FROM loan_applications
+
+            WHERE status = 'Pending'
+            """
+        )
+
+        pending_count = cur.fetchone()[0]
+
+
+        cur.execute(
+            """
+            SELECT COUNT(*)
+
+            FROM loan_applications
+
+            WHERE status = 'Approved'
+            """
+        )
+
+        approved_count = cur.fetchone()[0]
+
+
+        cur.execute(
+            """
+            SELECT COUNT(*)
+
+            FROM loan_applications
+
+            WHERE status = 'Rejected'
+            """
+        )
+
+        rejected_count = cur.fetchone()[0]
+
+
+    except Exception:
+
+        traceback.print_exc()
+
+        return """
+        <h2>Database error.</h2>
+        <p>Check Python console.</p>
+        """
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>Admin Dashboard</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                👨‍💼 Admin Dashboard
+            </b>
+
+            <div>
+
+                <a href="/admin-users">
+                    Users
+                </a>
+
+                <a href="/admin-loans">
+                    Loans
+                </a>
+
+                <a href="/logout">
+                    Logout
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <h1>
+                Admin Dashboard
+            </h1>
+
+
+            <div class="grid">
+
+                <div class="stat">
+
+                    <h2>
+                        {{ users }}
+                    </h2>
+
+                    <p>
+                        Total Users
+                    </p>
+
+                </div>
+
+
+                <div class="stat">
+
+                    <h2>
+                        {{ loans }}
+                    </h2>
+
+                    <p>
+                        Total Loans
+                    </p>
+
+                </div>
+
+
+                <div class="stat">
+
+                    <h2>
+                        {{ pending }}
+                    </h2>
+
+                    <p>
+                        Pending Loans
+                    </p>
+
+                </div>
+
+            </div>
+
+
+            <br>
+
+
+            <div class="grid">
+
+                <div class="stat">
+
+                    <h2>
+                        {{ approved }}
+                    </h2>
+
+                    <p>
+                        Approved Loans
+                    </p>
+
+                </div>
+
+
+                <div class="stat">
+
+                    <h2>
+                        {{ rejected }}
+                    </h2>
+
+                    <p>
+                        Rejected Loans
+                    </p>
+
+                </div>
+
+
+                <div class="stat">
+
+                    <h2>
+                        📊
+                    </h2>
+
+                    <p>
+                        Management
+                    </p>
+
+                </div>
+
+            </div>
+
+
+            <br>
+
+
+            <div class="card">
+
+                <h2>
+                    Loan Management
+                </h2>
+
+                <a class="btn"
+                   href="/admin-loans">
+
+                    View All Loans
+
+                </a>
+
+
+                <a class="btn btn-dark"
+                   href="/admin-users">
+
+                    View Users
+
+                </a>
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        users=users_count,
+        loans=loans_count,
+        pending=pending_count,
+        approved=approved_count,
+        rejected=rejected_count
+    )
+
+
+# ============================================================
+# ADMIN USERS
+# ============================================================
+
+@app.route("/admin-users")
+def admin_users():
+
+    if not current_admin_required():
+
+        return redirect("/admin-login")
+
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT
+                user_id,
+                full_name,
+                email,
+                phone,
+                upi_id,
+                created_at
+
+            FROM users
+
+            ORDER BY user_id DESC
+            """
+        )
+
+        users = cur.fetchall()
+
+    except Exception:
+
+        traceback.print_exc()
+
+        return """
+        <h2>Database error.</h2>
+        <p>Check Python console.</p>
+        """
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>Users</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                👨‍💼 All Users
+            </b>
+
+            <div>
+
+                <a href="/admin-dashboard">
+                    Dashboard
+                </a>
+
+                <a href="/admin-loans">
+                    Loans
+                </a>
+
+                <a href="/logout">
+                    Logout
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <div class="card">
+
+                <h2>
+                    Registered Users
+                </h2>
+
+
+                {% if not users %}
+
+                <p>
+                    No registered users.
+                </p>
+
+                {% else %}
+
+                <div class="table-wrapper">
+
+                    <table>
+
+                        <tr>
+
+                            <th>ID</th>
+
+                            <th>Name</th>
+
+                            <th>Email</th>
+
+                            <th>Phone</th>
+
+                            <th>UPI</th>
+
+                            <th>Registered</th>
+
+                        </tr>
+
+
+                        {% for user in users %}
+
+                        <tr>
+
+                            <td>
+                                {{ user[0] }}
+                            </td>
+
+                            <td>
+                                {{ user[1] }}
+                            </td>
+
+                            <td>
+                                {{ user[2] }}
+                            </td>
+
+                            <td>
+                                {{ user[3] }}
+                            </td>
+
+                            <td>
+                                {{ user[4] or "-" }}
+                            </td>
+
+                            <td>
+                                {{ user[5] }}
+                            </td>
+
+                        </tr>
+
+                        {% endfor %}
+
+                    </table>
+
+                </div>
+
+                {% endif %}
+
+            </div>
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        users=users
+    )
+
+
+# ============================================================
+# ADMIN LOANS
+# ============================================================
+
+@app.route("/admin-loans")
+def admin_loans():
+
+    if not current_admin_required():
+
+        return redirect("/admin-login")
+
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT
+
+                l.loan_id,
+
+                u.full_name,
+
+                u.email,
+
+                l.pan_number,
+
+                l.demat_number,
+
+                l.share_value,
+
+                l.requested_loan_amount,
+
+                l.interest_rate,
+
+                l.tenure_months,
+
+                l.loan_purpose,
+
+                l.status,
+
+                l.admin_remark,
+
+                l.applied_at
+
+            FROM loan_applications l
+
+            JOIN users u
+                ON l.user_id = u.user_id
+
+            ORDER BY l.loan_id DESC
+            """
+        )
+
+        loans = cur.fetchall()
+
+    except Exception:
+
+        traceback.print_exc()
+
+        return """
+        <h2>Database error.</h2>
+        <p>Check Python console.</p>
+        """
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return render_template_string(
+        """
+        <!DOCTYPE html>
+
+        <html>
+
+        <head>
+
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+
+            <title>Loan Management</title>
+
+            {{ style|safe }}
+
+        </head>
+
+        <body>
+
+        <div class="navbar">
+
+            <b>
+                👨‍💼 Loan Management
+            </b>
+
+            <div>
+
+                <a href="/admin-dashboard">
+                    Dashboard
+                </a>
+
+                <a href="/admin-users">
+                    Users
+                </a>
+
+                <a href="/logout">
+                    Logout
+                </a>
+
+            </div>
+
+        </div>
+
+
+        <div class="container">
+
+            <h1>
+                Loan Applications
+            </h1>
+
+
+            {% if not loans %}
+
+            <div class="card">
+                No loan applications found.
+            </div>
+
+            {% endif %}
+
+
+            {% for loan in loans %}
+
+            <div class="card loan-card">
+
+                <h2>
+                    Loan #{{ loan[0] }}
+                </h2>
+
+
+                <p>
+                    <b>User:</b>
+                    {{ loan[1] }}
+                </p>
+
+
+                <p>
+                    <b>Email:</b>
+                    {{ loan[2] }}
+                </p>
+
+
+                <p>
+                    <b>PAN:</b>
+                    {{ loan[3] }}
+                </p>
+
+
+                <p>
+                    <b>Demat:</b>
+                    {{ loan[4] }}
+                </p>
+
+
+                <p>
+                    <b>Share Value:</b>
+                    Rs.{{ loan[5] }}
+                </p>
+
+
+                <p>
+                    <b>Requested Loan:</b>
+                    Rs.{{ loan[6] }}
+                </p>
+
+
+                <p>
+                    <b>Interest:</b>
+                    {{ loan[7] }}%
+                </p>
+
+
+                <p>
+                    <b>Tenure:</b>
+                    {{ loan[8] }} months
+                </p>
+
+
+                <p>
+                    <b>Purpose:</b>
+                    {{ loan[9] }}
+                </p>
+
+
+                <p>
+
+                    <b>Status:</b>
+
+
+                    {% if loan[10] == "Approved" %}
+
+                    <span class="badge approved">
+                        Approved
+                    </span>
+
+                    {% elif loan[10] == "Rejected" %}
+
+                    <span class="badge rejected">
+                        Rejected
+                    </span>
+
+                    {% else %}
+
+                    <span class="badge pending">
+                        Pending
+                    </span>
+
+                    {% endif %}
+
+                </p>
+
+
+                <hr>
+
+
+                <form
+                    method="POST"
+                    action="/update-loan/{{ loan[0] }}"
+                >
+
+
+                    <label>
+                        Update Status
+                    </label>
+
+
+                    <select name="status">
+
+                        <option
+                            value="Pending"
+                            {% if loan[10] == "Pending" %}
+                            selected
+                            {% endif %}
+                        >
+                            Pending
+                        </option>
+
+
+                        <option
+                            value="Approved"
+                            {% if loan[10] == "Approved" %}
+                            selected
+                            {% endif %}
+                        >
+                            Approved
+                        </option>
+
+
+                        <option
+                            value="Rejected"
+                            {% if loan[10] == "Rejected" %}
+                            selected
+                            {% endif %}
+                        >
+                            Rejected
+                        </option>
+
+                    </select>
+
+
+                    <label>
+                        Admin Remark
+                    </label>
+
+
+                    <textarea
+                        name="remark"
+                        rows="3"
+                        placeholder="Enter admin remark...">{{ loan[11] or "" }}</textarea>
+
+
+                    <button type="submit">
+                        Update Loan
+                    </button>
+
+
+                </form>
+
+
+            </div>
+
+            {% endfor %}
+
+
+        </div>
+
+        </body>
+
+        </html>
+        """,
+        style=STYLE,
+        loans=loans
+    )
+
+
+# ============================================================
+# UPDATE LOAN
+# ============================================================
+
+@app.route(
+    "/update-loan/<int:loan_id>",
+    methods=["POST"]
+)
+def update_loan(loan_id):
+
+    if not current_admin_required():
+
+        return redirect("/admin-login")
+
+
+    status = request.form.get(
+        "status",
+        "Pending"
+    ).strip()
+
+
+    remark = request.form.get(
+        "remark",
+        ""
+    ).strip()
+
+
+    allowed_statuses = [
+        "Pending",
+        "Approved",
+        "Rejected"
+    ]
+
+
+    if status not in allowed_statuses:
+
+        return """
+        <h2>Invalid status.</h2>
+        <a href="/admin-loans">
+            Back
+        </a>
+        """, 400
+
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_connection()
+        cur = conn.cursor()
+
+
+        # ====================================================
+        # OLD STATUS
+        # ====================================================
+
+        cur.execute(
+            """
+            SELECT status
+
+            FROM loan_applications
+
+            WHERE loan_id = %s
+            """,
+            (loan_id,)
+        )
+
+
+        result = cur.fetchone()
+
+
+        if not result:
+
+            return """
+            <h2>Loan not found.</h2>
+            <a href="/admin-loans">
+                Back
+            </a>
+            """, 404
+
+
+        old_status = result[0]
+
+
+        # ====================================================
+        # UPDATE LOAN
+        # ====================================================
+
+        cur.execute(
+            """
+            UPDATE loan_applications
+
+            SET
+                status = %s,
+                admin_remark = %s,
+                updated_at = CURRENT_TIMESTAMP
+
+            WHERE loan_id = %s
+            """,
+            (
+                status,
+                remark,
+                loan_id
+            )
+        )
+
+
+        # ====================================================
+        # HISTORY
+        # ====================================================
+
+        cur.execute(
+            """
+            INSERT INTO loan_history
+            (
+                loan_id,
+                old_status,
+                new_status,
+                remark
+            )
+
+            VALUES
+            (%s,%s,%s,%s)
+            """,
+            (
+                loan_id,
+                old_status,
+                status,
+                remark
+            )
+        )
+
+
+        conn.commit()
+
+
+    except Exception:
+
+        if conn:
+            conn.rollback()
+
+        traceback.print_exc()
+
+        return """
+        <h2>Loan update failed.</h2>
+
+        <p>
+            Check the Python console for the error.
+        </p>
+
+        <a href="/admin-loans">
+            Back to Loans
+        </a>
+        """, 500
+
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+    return redirect(
+        "/admin-loans"
+    )
+
+
+# ============================================================
+# LOGOUT
+# ============================================================
+
+@app.route("/logout")
+def logout():
+
+    session.clear()
+
+    return redirect("/")
+
+
+# ============================================================
+# 404 ERROR
+# ============================================================
+
+@app.errorhandler(404)
+def page_not_found(error):
+
+    return """
+    <!DOCTYPE html>
+
+    <html>
+
+    <head>
+
+        <title>404</title>
+
+        <style>
+
+            body {
+                font-family: Arial;
+                background: #f1f5f9;
+                text-align: center;
+                padding: 60px;
+            }
+
+            .box {
+                background: white;
+                max-width: 600px;
+                margin: auto;
+                padding: 40px;
+                border-radius: 15px;
+                box-shadow: 0 5px 20px rgba(0,0,0,0.1);
+            }
+
+            h1 {
+                font-size: 60px;
+                color: #dc2626;
+            }
+
+            a {
+                display: inline-block;
+                padding: 12px 20px;
+                background: #2563eb;
+                color: white;
+                text-decoration: none;
+                border-radius: 8px;
+            }
+
+        </style>
+
+    </head>
+
+    <body>
+
+        <div class="box">
+
+            <h1>404</h1>
+
+            <h2>Page Not Found</h2>
+
+            <p>
+                The requested page does not exist.
+            </p>
+
+            <a href="/">
+                Go Home
+            </a>
+
+        </div>
+
+    </body>
+
+    </html>
+    """, 404
+
+@app.errorhandler(500)
+def internal_error(error):
+
+
+    traceback.print_exc()
+
+    return """
+    <!DOCTYPE html>
+
+    <html>
+
+    <head>
+
+        <title>500 - Internal Server Error</title>
+
+        <style>
+
+            body {
+                font-family: Arial;
+                background: #f1f5f9;
+                margin: 0;
+                padding: 50px;
+            }
+
+            .box {
+                max-width: 700px;
+                margin: auto;
+                background: white;
+                padding: 40px;
+                border-radius: 15px;
+                box-shadow: 0 5px 20px rgba(0,0,0,0.1);
+                text-align: center;
+            }
+
+            h1 {
+                color: #dc2626;
+                font-size: 60px;
+                margin: 0;
+            }
+
+            a {
+                display: inline-block;
+                background: #2563eb;
+                color: white;
+                padding: 12px 20px;
+                border-radius: 8px;
+                text-decoration: none;
+                margin-top: 20px;
+            }
+
+        </style>
+
+    </head>
+
+    <body>
+
+        <div class="box">
+
+            <h1>500</h1>
+
+            <h2>Internal Server Error</h2>
+
+            <p>
+                Something went wrong on the server.
+            </p>
+
+            <p>
+                Check the Python/Jupyter console
+                for the actual error.
+            </p>
+
+            <a href="/">
+                Go Home
+            </a>
+
+        </div>
+
+    </body>
+
+    </html>
+    """, 500
+
+
+
+def initialize_application():
+
+    create_database_if_needed()
+    create_tables()
+
+
+try:
+
+    initialize_application()
+
+except Exception:
+
+    traceback.print_exc()
+
+    raise
+
+if __name__ == "__main__":
+
+    app.run(
+        host="0.0.0.0",
+        port=5000,
+        debug=False,
+        use_reloader=False
+    )
